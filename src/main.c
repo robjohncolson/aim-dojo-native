@@ -22,7 +22,8 @@ int main(void)
         return 1;
     }
 
-    if (audio_open(1, &info) != 0) {
+    /* Regular speakers: centered click, HRTF off. */
+    if (audio_open(0, &info) != 0) {
         fprintf(stderr, "main: audio_open failed\n");
         present_close();
         return 1;
@@ -30,13 +31,6 @@ int main(void)
 
     printf("device %s hrtf %d period_ms %.3f\n",
            info.device_name, info.hrtf, info.period_ms);
-
-    if (info.hrtf != 1) {
-        fprintf(stderr, "main: HRTF is not enabled\n");
-        audio_close();
-        present_close();
-        return 1;
-    }
 
     if (taplog_open(&log) != 0) {
         fprintf(stderr, "main: taplog_open failed\n");

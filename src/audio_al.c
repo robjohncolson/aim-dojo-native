@@ -5,6 +5,9 @@
 #include <AL/alc.h>
 #include <AL/alext.h>
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -67,9 +70,75 @@ static int contains_ci(const char *haystack, const char *needle)
     return 0;
 }
 
+static int readable(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+
+    if (file == NULL) {
+        return 0;
+    }
+    fclose(file);
+    return 1;
+}
+
+static void cut_last_component(char *path)
+{
+    char *slash = strrchr(path, '\\');
+    char *fwd = strrchr(path, '/');
+
+    if (fwd != NULL && (slash == NULL || fwd > slash)) {
+        slash = fwd;
+    }
+    if (slash != NULL) {
+        *slash = '\0';
+    }
+}
+
+static int join_tick(char *out, size_t cap, const char *dir)
+{
+    size_t n = strlen(dir);
+    const char *tail = "\\assets\\tick.wav";
+    size_t tail_n = strlen(tail);
+
+    if (n + tail_n + 1 > cap) {
+        return 1;
+    }
+    memcpy(out, dir, n);
+    memcpy(out + n, tail, tail_n + 1);
+    return 0;
+}
+
+/* cwd first, then beside the exe, then the repo folder above build/. */
+static int locate_tick(char *out, size_t cap)
+{
+    char exe[MAX_PATH];
+    DWORD n;
+
+    if (readable("assets/tick.wav")) {
+        snprintf(out, cap, "%s", "assets/tick.wav");
+        return 0;
+    }
+
+    n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        cut_last_component(exe);
+        if (join_tick(out, cap, exe) == 0 && readable(out)) {
+            return 0;
+        }
+        cut_last_component(exe);
+        if (join_tick(out, cap, exe) == 0 && readable(out)) {
+            return 0;
+        }
+    }
+
+    fprintf(stderr, "audio_open: cannot find assets/tick.wav\n");
+    return 1;
+}
+
 static int load_tick_wav(void)
 {
     FILE *file = NULL;
+    char wav_path[MAX_PATH];
     unsigned char *bytes = NULL;
     long file_len_long;
     size_t file_len;
@@ -84,9 +153,12 @@ static int load_tick_wav(void)
     size_t pcm_size = 0;
     ALenum al_error;
 
-    file = fopen("assets/tick.wav", "rb");
+    if (locate_tick(wav_path, sizeof(wav_path)) != 0) {
+        return 1;
+    }
+    file = fopen(wav_path, "rb");
     if (file == NULL) {
-        perror("audio_open: assets/tick.wav");
+        perror(wav_path);
         return 1;
     }
     if (fseek(file, 0, SEEK_END) != 0) {
