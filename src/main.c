@@ -55,9 +55,10 @@ int main(void)
             }
 
             taplog_add(&log, key_tick, attack_tick);
-            white_frames = 8;
+            white_frames = 12;
         }
 
+        present_taps(log.count);
         if (present_frame(white_frames > 0 ? 1.0f : 0.08f,
                           white_frames > 0 ? 1.0f : 0.08f,
                           white_frames > 0 ? 1.0f : 0.08f) != 0) {

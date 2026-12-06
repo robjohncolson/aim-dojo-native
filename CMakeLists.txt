@@ -28,7 +28,7 @@ function(add_spike target)
         ${OPENAL_LIB}
         stdc++
         pthread
-        d3d11 dxgi uuid ole32 oleaut32 winmm avrt user32 gdi32 shell32
+        d3d11 dxgi d3dcompiler uuid ole32 oleaut32 winmm avrt user32 gdi32 shell32
         ksuser mmdevapi propsys cfgmgr32)
     target_link_options(${target} PRIVATE -static-libstdc++ -static-libgcc)
 endfunction()

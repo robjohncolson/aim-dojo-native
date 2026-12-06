@@ -4,9 +4,11 @@
 /* A window on this GPU. vsync on. Returns 0 on success.
    The .c file defines COBJMACROS before d3d11.h and dxgi.h. */
 int present_open(int width, int height);
-/* Draw one solid frame. rgb is 0..1. Returns 0 on success.
+/* Draw one frame. r > 0.5 lights the center mark. Returns 0 on success.
    Does not consume key messages. */
 int present_frame(float r, float g, float b);
+/* How many of the 64 bottom marks are filled. */
+void present_taps(int count);
 void present_close(void);
 /* 1 after Escape or WM_CLOSE. */
 int present_quit(void);

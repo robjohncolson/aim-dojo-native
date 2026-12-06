@@ -7,6 +7,7 @@
 #include <initguid.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <d3dcompiler.h>
 
 #include <stdio.h>
 
@@ -17,10 +18,17 @@ static IDXGISwapChain1 *g_swap;
 static ID3D11RenderTargetView *g_rtv;
 static IDXGIFactory2 *g_factory;
 static IDXGIAdapter *g_adapter;
+static ID3D11Texture2D *g_back;
+static ID3D11VertexShader *g_vs;
+static ID3D11PixelShader *g_ps;
+static ID3D11Buffer *g_cb;
+static int g_shader_ok;
+static int g_taps;
 static int g_quit;
 
 static void raise_window(HWND hwnd);
 static void remember_keys_already_down(void);
+static int compile_mark(void);
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -179,6 +187,10 @@ int present_open(int width, int height)
     ID3D11Texture2D_Release(back_buffer);
     back_buffer = NULL;
 
+    if (compile_mark() != 0) {
+        fprintf(stderr, "present_open: mark shader unavailable, using a solid clear\n");
+    }
+
     return 0;
 
 fail:
@@ -194,24 +206,196 @@ fail:
     return 1;
 }
 
-int present_frame(float r, float g, float b)
+static const char *g_vs_src =
+    "struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };"
+    "Out main(uint id : SV_VertexID) {"
+    "  float2 p = float2((id << 1) & 2, id & 2);"
+    "  Out o;"
+    "  o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);"
+    "  o.uv = p;"
+    "  return o;"
+    "}";
+
+static const char *g_ps_src =
+    "cbuffer CB : register(b0) { float lit; float taps; float aspect; float pad; };"
+    "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {"
+    "  float2 c = uv - float2(0.5, 0.46);"
+    "  c.x *= aspect;"
+    "  float d = length(c);"
+    "  float disc = 1.0 - smoothstep(0.09, 0.11, d);"
+    "  float3 bg = float3(0.12, 0.14, 0.18);"
+    "  float3 mark = lit > 0.5 ? float3(1.0, 0.95, 0.55) : float3(0.55, 0.75, 0.95);"
+    "  float3 col = lerp(bg, mark, disc);"
+    "  float row = step(0.86, uv.y) * step(uv.y, 0.94);"
+    "  float x = uv.x * 64.0;"
+    "  float idx = floor(x);"
+    "  float gap = step(0.18, frac(x)) * step(frac(x), 0.82);"
+    "  float on = step(idx, taps - 1.0);"
+    "  float3 pip = on > 0.5 ? float3(0.95, 0.78, 0.25) : float3(0.22, 0.24, 0.28);"
+    "  col = lerp(col, pip, row * gap);"
+    "  return float4(col, 1.0);"
+    "}";
+
+static int compile_one(const char *src, const char *entry, const char *profile, ID3DBlob **blob)
 {
-    FLOAT color[4];
+    ID3DBlob *err = NULL;
     HRESULT hr;
 
-    if (g_context == NULL || g_rtv == NULL || g_swap == NULL) {
+    hr = D3DCompile(src, strlen(src), "mark", NULL, NULL, entry, profile, 0, 0, blob, &err);
+    if (FAILED(hr)) {
+        if (err != NULL) {
+            fprintf(stderr, "%s\n", (const char *)ID3D10Blob_GetBufferPointer(err));
+            ID3D10Blob_Release(err);
+        }
+        return 1;
+    }
+    if (err != NULL) {
+        ID3D10Blob_Release(err);
+    }
+    return 0;
+}
+
+static int compile_mark(void)
+{
+    ID3DBlob *vs_blob = NULL;
+    ID3DBlob *ps_blob = NULL;
+    D3D11_BUFFER_DESC bd;
+    HRESULT hr;
+
+    g_shader_ok = 0;
+    if (compile_one(g_vs_src, "main", "vs_5_0", &vs_blob) != 0) {
+        return 1;
+    }
+    if (compile_one(g_ps_src, "main", "ps_5_0", &ps_blob) != 0) {
+        ID3D10Blob_Release(vs_blob);
+        return 1;
+    }
+
+    hr = ID3D11Device_CreateVertexShader(g_device,
+                                         ID3D10Blob_GetBufferPointer(vs_blob),
+                                         ID3D10Blob_GetBufferSize(vs_blob),
+                                         NULL, &g_vs);
+    if (SUCCEEDED(hr)) {
+        hr = ID3D11Device_CreatePixelShader(g_device,
+                                            ID3D10Blob_GetBufferPointer(ps_blob),
+                                            ID3D10Blob_GetBufferSize(ps_blob),
+                                            NULL, &g_ps);
+    }
+    ID3D10Blob_Release(vs_blob);
+    ID3D10Blob_Release(ps_blob);
+    if (FAILED(hr)) {
+        fprintf(stderr, "present_open: CreateShader failed (0x%08lx)\n", (unsigned long)hr);
+        return 1;
+    }
+
+    ZeroMemory(&bd, sizeof(bd));
+    bd.ByteWidth = 16;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = ID3D11Device_CreateBuffer(g_device, &bd, NULL, &g_cb);
+    if (FAILED(hr)) {
+        fprintf(stderr, "present_open: constant buffer failed (0x%08lx)\n", (unsigned long)hr);
+        return 1;
+    }
+
+    g_shader_ok = 1;
+    return 0;
+}
+
+void present_taps(int count)
+{
+    if (count < 0) {
+        count = 0;
+    }
+    if (count > 64) {
+        count = 64;
+    }
+    g_taps = count;
+}
+
+int present_frame(float r, float g, float b)
+{
+    ID3D11Texture2D *back = NULL;
+    D3D11_TEXTURE2D_DESC desc;
+    D3D11_VIEWPORT vp;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    FLOAT color[4];
+    float cb[4];
+    HRESULT hr;
+
+    if (g_context == NULL || g_swap == NULL) {
         fprintf(stderr, "present_frame: presenter is not open\n");
         return 1;
     }
 
-    color[0] = r;
-    color[1] = g;
-    color[2] = b;
+    hr = IDXGISwapChain1_GetBuffer(g_swap, 0, &IID_ID3D11Texture2D, (void **)&back);
+    if (FAILED(hr)) {
+        fprintf(stderr, "present_frame: GetBuffer failed (0x%08lx)\n", (unsigned long)hr);
+        return 1;
+    }
+    if (back != g_back) {
+        if (g_rtv != NULL) {
+            ID3D11RenderTargetView_Release(g_rtv);
+            g_rtv = NULL;
+        }
+        if (g_back != NULL) {
+            ID3D11Texture2D_Release(g_back);
+        }
+        g_back = back;
+        hr = ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)g_back,
+                                                 NULL, &g_rtv);
+        if (FAILED(hr)) {
+            fprintf(stderr, "present_frame: CreateRenderTargetView failed (0x%08lx)\n",
+                    (unsigned long)hr);
+            return 1;
+        }
+    } else {
+        ID3D11Texture2D_Release(back);
+    }
+
+    ID3D11Texture2D_GetDesc(g_back, &desc);
+    ZeroMemory(&vp, sizeof(vp));
+    vp.Width = (FLOAT)desc.Width;
+    vp.Height = (FLOAT)desc.Height;
+    vp.MaxDepth = 1.0f;
+    ID3D11DeviceContext_RSSetViewports(g_context, 1, &vp);
+
+    if (g_shader_ok) {
+        color[0] = 0.12f;
+        color[1] = 0.14f;
+        color[2] = 0.18f;
+    } else {
+        color[0] = r;
+        color[1] = g;
+        color[2] = b;
+    }
     color[3] = 1.0f;
 
     ID3D11DeviceContext_OMSetRenderTargets(g_context, 1, &g_rtv, NULL);
     ID3D11DeviceContext_ClearRenderTargetView(g_context, g_rtv, color);
 
+    if (g_shader_ok) {
+        cb[0] = (r > 0.5f) ? 1.0f : 0.0f;
+        cb[1] = (float)g_taps;
+        cb[2] = desc.Height > 0 ? (float)desc.Width / (float)desc.Height : 1.0f;
+        cb[3] = 0.0f;
+        hr = ID3D11DeviceContext_Map(g_context, (ID3D11Resource *)g_cb, 0,
+                                     D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (SUCCEEDED(hr)) {
+            memcpy(mapped.pData, cb, sizeof(cb));
+            ID3D11DeviceContext_Unmap(g_context, (ID3D11Resource *)g_cb, 0);
+            ID3D11DeviceContext_IASetInputLayout(g_context, NULL);
+            ID3D11DeviceContext_IASetPrimitiveTopology(g_context,
+                                                       D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D11DeviceContext_VSSetShader(g_context, g_vs, NULL, 0);
+            ID3D11DeviceContext_PSSetShader(g_context, g_ps, NULL, 0);
+            ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &g_cb);
+            ID3D11DeviceContext_Draw(g_context, 3, 0);
+        }
+    }
+
+    (void)b;
     hr = IDXGISwapChain1_Present(g_swap, 1, 0);
     if (FAILED(hr)) {
         fprintf(stderr, "present_frame: IDXGISwapChain1_Present failed (0x%08lx)\n",
@@ -228,6 +412,23 @@ void present_close(void)
         ID3D11RenderTargetView_Release(g_rtv);
         g_rtv = NULL;
     }
+    if (g_back != NULL) {
+        ID3D11Texture2D_Release(g_back);
+        g_back = NULL;
+    }
+    if (g_cb != NULL) {
+        ID3D11Buffer_Release(g_cb);
+        g_cb = NULL;
+    }
+    if (g_ps != NULL) {
+        ID3D11PixelShader_Release(g_ps);
+        g_ps = NULL;
+    }
+    if (g_vs != NULL) {
+        ID3D11VertexShader_Release(g_vs);
+        g_vs = NULL;
+    }
+    g_shader_ok = 0;
     if (g_swap != NULL) {
         IDXGISwapChain1_Release(g_swap);
         g_swap = NULL;
