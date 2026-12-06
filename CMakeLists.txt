@@ -23,8 +23,14 @@ function(add_spike target)
         ${CMAKE_SOURCE_DIR}/include
         ${OPENAL_ROOT}/include)
     target_compile_definitions(${target} PRIVATE __USE_MINGW_ANSI_STDIO=1)
+    # OpenAL Soft is C++. The static archive needs libstdc++ and the WASAPI imports.
     target_link_libraries(${target} PRIVATE
-        ${OPENAL_LIB} d3d11 dxgi uuid ole32 winmm avrt user32 gdi32 shell32)
+        ${OPENAL_LIB}
+        stdc++
+        pthread
+        d3d11 dxgi uuid ole32 oleaut32 winmm avrt user32 gdi32 shell32
+        ksuser mmdevapi propsys cfgmgr32)
+    target_link_options(${target} PRIVATE -static-libstdc++ -static-libgcc)
 endfunction()
 
 add_spike(present_demo src/present_demo.c src/present_d3d11.c src/clock_win.c)
