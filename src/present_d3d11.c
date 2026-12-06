@@ -95,6 +95,8 @@ int present_open(int width, int height)
     }
 
     ShowWindow(g_hwnd, SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+    SetFocus(g_hwnd);
 
     hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
                            NULL, 0, D3D11_SDK_VERSION,
@@ -254,6 +256,39 @@ int present_quit(void)
     return g_quit ? 1 : 0;
 }
 
+/* Enter is still down after launching from a console. Pinch-zoom pulses Ctrl.
+   Those are not taps. */
+static int ignored_key(WPARAM vk)
+{
+    switch (vk) {
+    case VK_RETURN:
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int take_tap(const Clock *clock, long long *key_tick, MSG *msg)
+{
+    if (key_tick != NULL) {
+        *key_tick = clock_now(clock);
+    }
+    TranslateMessage(msg);
+    DispatchMessageW(msg);
+    return 1;
+}
+
 int present_poll_key(const Clock *clock, long long *key_tick)
 {
     MSG msg;
@@ -264,17 +299,16 @@ int present_poll_key(const Clock *clock, long long *key_tick)
             continue;
         }
 
+        if (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK) {
+            return take_tap(clock, key_tick, &msg);
+        }
+
         if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
             (msg.lParam & (1L << 30)) == 0) {
             if (msg.wParam == VK_ESCAPE) {
                 g_quit = 1;
-            } else {
-                if (key_tick != NULL) {
-                    *key_tick = clock_now(clock);
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-                return 1;
+            } else if (!ignored_key(msg.wParam)) {
+                return take_tap(clock, key_tick, &msg);
             }
         }
 
