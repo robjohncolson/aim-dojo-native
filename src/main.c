@@ -10,7 +10,7 @@ int main(void)
     Clock clock;
     AudioInfo info;
     TapLog log;
-    int white = 0;
+    int white_frames = 0;
 
     if (clock_open(&clock) != 0) {
         fprintf(stderr, "main: clock_open failed\n");
@@ -31,6 +31,8 @@ int main(void)
 
     printf("device %s hrtf %d period_ms %.3f\n",
            info.device_name, info.hrtf, info.period_ms);
+    printf("press any key, or click the window. escape closes.\n");
+    fflush(stdout);
 
     if (taplog_open(&log) != 0) {
         fprintf(stderr, "main: taplog_open failed\n");
@@ -53,19 +55,21 @@ int main(void)
             }
 
             taplog_add(&log, key_tick, attack_tick);
-            white = 1;
+            white_frames = 8;
         }
 
-        if (present_frame(white ? 1.0f : 0.08f,
-                          white ? 1.0f : 0.08f,
-                          white ? 1.0f : 0.08f) != 0) {
+        if (present_frame(white_frames > 0 ? 1.0f : 0.08f,
+                          white_frames > 0 ? 1.0f : 0.08f,
+                          white_frames > 0 ? 1.0f : 0.08f) != 0) {
             fprintf(stderr, "main: present_frame failed\n");
             audio_close();
             present_close();
             return 1;
         }
 
-        white = 0;
+        if (white_frames > 0) {
+            white_frames--;
+        }
     }
 
     if (log.count > 0) {

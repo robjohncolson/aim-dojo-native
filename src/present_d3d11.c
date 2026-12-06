@@ -19,6 +19,9 @@ static IDXGIFactory2 *g_factory;
 static IDXGIAdapter *g_adapter;
 static int g_quit;
 
+static void raise_window(HWND hwnd);
+static void remember_keys_already_down(void);
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
@@ -95,8 +98,8 @@ int present_open(int width, int height)
     }
 
     ShowWindow(g_hwnd, SW_SHOW);
-    SetForegroundWindow(g_hwnd);
-    SetFocus(g_hwnd);
+    raise_window(g_hwnd);
+    remember_keys_already_down();
 
     hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
                            NULL, 0, D3D11_SDK_VERSION,
@@ -256,37 +259,133 @@ int present_quit(void)
     return g_quit ? 1 : 0;
 }
 
-/* Enter is still down after launching from a console. Pinch-zoom pulses Ctrl.
-   Those are not taps. */
-static int ignored_key(WPARAM vk)
+static unsigned char g_held_at_open[256];
+static unsigned char g_saw_release[256];
+static int g_have_tap;
+static long long g_last_tap;
+
+static void raise_window(HWND hwnd)
 {
-    switch (vk) {
-    case VK_RETURN:
-    case VK_CONTROL:
-    case VK_LCONTROL:
-    case VK_RCONTROL:
-    case VK_SHIFT:
-    case VK_LSHIFT:
-    case VK_RSHIFT:
-    case VK_MENU:
-    case VK_LMENU:
-    case VK_RMENU:
-    case VK_LWIN:
-    case VK_RWIN:
-        return 1;
-    default:
+    HWND foreground = GetForegroundWindow();
+    DWORD foreground_thread = GetWindowThreadProcessId(foreground, NULL);
+    DWORD this_thread = GetCurrentThreadId();
+    BOOL attached = FALSE;
+
+    if (foreground_thread != 0 && foreground_thread != this_thread) {
+        attached = AttachThreadInput(foreground_thread, this_thread, TRUE);
+    }
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    if (attached) {
+        AttachThreadInput(foreground_thread, this_thread, FALSE);
+    }
+}
+
+/* A key still held while the window opens (the Enter from the console)
+   does not count until it is released. Later presses do. */
+static void remember_keys_already_down(void)
+{
+    int vk;
+
+    for (vk = 1; vk < 256; vk++) {
+        g_held_at_open[vk] = (GetAsyncKeyState(vk) & 0x8000) ? 1 : 0;
+        g_saw_release[vk] = g_held_at_open[vk] ? 0 : 1;
+    }
+}
+
+static int key_counts(WPARAM vk, int is_down)
+{
+    if (vk <= 0 || vk >= 256) {
         return 0;
     }
+    if (!is_down) {
+        g_saw_release[vk] = 1;
+        return 0;
+    }
+    if (g_held_at_open[vk] && !g_saw_release[vk]) {
+        return 0;
+    }
+    return 1;
+}
+
+static int too_soon(const Clock *clock)
+{
+    long long now;
+
+    if (clock == NULL || clock->freq <= 0) {
+        return 0;
+    }
+    now = clock_now(clock);
+    if (g_have_tap && (now - g_last_tap) < clock->freq / 10) {
+        return 1;
+    }
+    g_last_tap = now;
+    g_have_tap = 1;
+    return 0;
 }
 
 static int take_tap(const Clock *clock, long long *key_tick, MSG *msg)
 {
+    if (too_soon(clock)) {
+        if (msg != NULL) {
+            TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
+        return 0;
+    }
     if (key_tick != NULL) {
         *key_tick = clock_now(clock);
     }
-    TranslateMessage(msg);
-    DispatchMessageW(msg);
+    if (msg != NULL) {
+        TranslateMessage(msg);
+        DispatchMessageW(msg);
+    }
     return 1;
+}
+
+static int poll_console(const Clock *clock, long long *key_tick)
+{
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD waiting = 0;
+
+    if (input == NULL || input == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    if (!GetNumberOfConsoleInputEvents(input, &waiting)) {
+        return 0;
+    }
+    while (waiting > 0) {
+        INPUT_RECORD record;
+        DWORD got = 0;
+        WORD vk;
+        int down;
+
+        if (!ReadConsoleInputW(input, &record, 1, &got) || got != 1) {
+            break;
+        }
+        waiting--;
+        if (record.EventType != KEY_EVENT) {
+            continue;
+        }
+        vk = record.Event.KeyEvent.wVirtualKeyCode;
+        down = record.Event.KeyEvent.bKeyDown
+            && record.Event.KeyEvent.wRepeatCount <= 1;
+        if (!record.Event.KeyEvent.bKeyDown) {
+            key_counts(vk, 0);
+            continue;
+        }
+        if (!down || !key_counts(vk, 1)) {
+            continue;
+        }
+        if (vk == VK_ESCAPE) {
+            g_quit = 1;
+            return 0;
+        }
+        if (take_tap(clock, key_tick, NULL)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int present_poll_key(const Clock *clock, long long *key_tick)
@@ -294,27 +393,41 @@ int present_poll_key(const Clock *clock, long long *key_tick)
     MSG msg;
 
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        int down;
+
         if (msg.message == WM_QUIT) {
             g_quit = 1;
             continue;
         }
 
         if (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK) {
-            return take_tap(clock, key_tick, &msg);
+            if (take_tap(clock, key_tick, &msg)) {
+                return 1;
+            }
+            continue;
         }
 
-        if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
-            (msg.lParam & (1L << 30)) == 0) {
+        if (msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP) {
+            key_counts(msg.wParam, 0);
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+
+        down = (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+            && (msg.lParam & (1L << 30)) == 0;
+        if (down && key_counts(msg.wParam, 1)) {
             if (msg.wParam == VK_ESCAPE) {
                 g_quit = 1;
-            } else if (!ignored_key(msg.wParam)) {
-                return take_tap(clock, key_tick, &msg);
+            } else if (take_tap(clock, key_tick, &msg)) {
+                return 1;
             }
+            continue;
         }
 
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    return 0;
+    return poll_console(clock, key_tick);
 }
